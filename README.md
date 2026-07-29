@@ -73,7 +73,13 @@ TWO_C8_BASE_URL=https://doppelmayr.2c8.com   # Host URL; /mt-backend is appended
 TWO_C8_API_KEY=                              # API key sent as x-api-key
 ```
 
-Both values can also be supplied as plain environment variables. The local `.env` loader is tolerant of accidentally wrapped values, but the API key should still be kept on one physical line whenever possible.
+Both values can also be supplied as plain environment variables. The local `.env` loader is tolerant of accidentally wrapped values (and now logs a warning when it joins a continuation line), but the API key should still be kept on one physical line whenever possible.
+
+Optional tuning:
+
+```
+TWO_C8_OPENAPI_CACHE_TTL=3600   # Seconds before the cached OpenAPI schema is refetched; 0 disables expiry
+```
 
 ## Running locally
 
