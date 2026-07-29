@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import logging
 import os
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -12,6 +15,8 @@ from uuid import UUID
 import httpx
 import yaml
 from fastmcp import FastMCP
+
+logger = logging.getLogger("2c8-mcp")
 
 
 def _load_local_env() -> None:
@@ -45,6 +50,12 @@ def _load_local_env() -> None:
             continue
 
         if current_key is not None:
+            logger.warning(
+                "Joining continuation line onto %r while parsing %s; keep each "
+                "value on a single physical line to avoid corrupted values.",
+                current_key,
+                env_path,
+            )
             parsed[current_key] += stripped
 
     for key, value in parsed.items():
@@ -65,6 +76,16 @@ mcp = FastMCP(
 )
 
 _OPENAPI_CACHE: dict[str, Any] | None = None
+_OPENAPI_CACHE_AT: float | None = None
+_OPENAPI_CACHE_LOCK = asyncio.Lock()
+_OPENAPI_CACHE_TTL = float(os.environ.get("TWO_C8_OPENAPI_CACHE_TTL", "3600"))
+_HTTP_TIMEOUT = 30
+_HTTP_CLIENT: httpx.AsyncClient | None = None
+_HTTP_CLIENT_LOCK = asyncio.Lock()
+_SYMBOL_FETCH_CONCURRENCY = 8
+# Ceiling for the raw call_api_get passthrough so a single huge response cannot
+# blow up the client context. Internal calls stay unbounded (max_json_chars=None).
+_MAX_JSON_CHARS = 200_000
 _DEFAULT_BUSINESS_REPOSITORY = "IFS CLOUD"
 _PRIMARY_FLOW_EDGE_TYPES = {"IS_FOLLOWED_BY", "FLOW"}
 _IFS_DOMAIN_KEYWORDS: dict[str, list[str]] = {
@@ -303,6 +324,7 @@ def _serialize_response(
     *,
     include_binary_base64: bool = False,
     max_text_chars: int = 12000,
+    max_json_chars: int | None = None,
 ) -> dict[str, Any]:
     content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
     payload: dict[str, Any] = {
@@ -313,10 +335,18 @@ def _serialize_response(
     }
 
     if "json" in content_type:
-        try:
-            payload["data"] = response.json()
-        except ValueError:
-            payload["text"] = response.text[:max_text_chars]
+        raw = response.text
+        if max_json_chars is not None and len(raw) > max_json_chars:
+            # Return a bounded preview instead of a multi-megabyte JSON body.
+            payload["data_truncated"] = True
+            payload["data_size_chars"] = len(raw)
+            payload["text"] = raw[:max_text_chars]
+            payload["truncated"] = True
+        else:
+            try:
+                payload["data"] = response.json()
+            except ValueError:
+                payload["text"] = raw[:max_text_chars]
     elif content_type.startswith("text/") or "xml" in content_type or "yaml" in content_type:
         text = response.text
         payload["text"] = text[:max_text_chars]
@@ -329,12 +359,24 @@ def _serialize_response(
     return payload
 
 
+async def _get_http_client() -> httpx.AsyncClient:
+    """Return a lazily-created, shared AsyncClient so connections are reused."""
+
+    global _HTTP_CLIENT
+    if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+        async with _HTTP_CLIENT_LOCK:
+            if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+                _HTTP_CLIENT = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
+    return _HTTP_CLIENT
+
+
 async def _request(
     method: str,
     path: str,
     *,
     query_params: dict[str, Any] | None = None,
     include_binary_base64: bool = False,
+    max_json_chars: int | None = None,
 ) -> dict[str, Any]:
     sanitized_query = {
         key: _coerce_query_value(value)
@@ -342,23 +384,46 @@ async def _request(
         if value is not None
     }
 
-    async with httpx.AsyncClient(timeout=30) as client:
-        response = await client.request(
-            method=method,
-            url=_build_api_url(path),
-            headers=_build_headers(),
-            params=sanitized_query,
-        )
-    return _serialize_response(response, include_binary_base64=include_binary_base64)
+    client = await _get_http_client()
+    response = await client.request(
+        method=method,
+        url=_build_api_url(path),
+        headers=_build_headers(),
+        params=sanitized_query,
+    )
+    return _serialize_response(
+        response,
+        include_binary_base64=include_binary_base64,
+        max_json_chars=max_json_chars,
+    )
+
+
+def _openapi_cache_valid() -> bool:
+    if _OPENAPI_CACHE is None:
+        return False
+    if _OPENAPI_CACHE_TTL <= 0:
+        return True
+    if _OPENAPI_CACHE_AT is None:
+        return False
+    return (time.monotonic() - _OPENAPI_CACHE_AT) < _OPENAPI_CACHE_TTL
 
 
 async def _get_openapi_schema() -> dict[str, Any]:
-    global _OPENAPI_CACHE
-    if _OPENAPI_CACHE is None:
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.get(_openapi_url(), headers={"Accept": "application/yaml, text/yaml, text/plain"})
-            response.raise_for_status()
+    global _OPENAPI_CACHE, _OPENAPI_CACHE_AT
+    if _openapi_cache_valid():
+        return _OPENAPI_CACHE
+    async with _OPENAPI_CACHE_LOCK:
+        # Re-check under the lock so concurrent first callers fetch only once.
+        if _openapi_cache_valid():
+            return _OPENAPI_CACHE
+        client = await _get_http_client()
+        response = await client.get(
+            _openapi_url(),
+            headers={"Accept": "application/yaml, text/yaml, text/plain"},
+        )
+        response.raise_for_status()
         _OPENAPI_CACHE = yaml.safe_load(response.text)
+        _OPENAPI_CACHE_AT = time.monotonic()
     return _OPENAPI_CACHE
 
 
@@ -368,6 +433,7 @@ async def _execute_get_operation(
     path_params: dict[str, Any] | None = None,
     query_params: dict[str, Any] | None = None,
     include_binary_base64: bool = False,
+    max_json_chars: int | None = None,
 ) -> dict[str, Any]:
     schema = await _get_openapi_schema()
     operation = _find_operation(schema, operation_id)
@@ -377,6 +443,7 @@ async def _execute_get_operation(
         path,
         query_params=query_params,
         include_binary_base64=include_binary_base64,
+        max_json_chars=max_json_chars,
     )
     return {
         "operation": {
@@ -484,7 +551,12 @@ async def _resolve_repository(repository: str | None = None) -> dict[str, Any]:
 
 
 def _process_title(model: dict[str, Any], preferred_language: str = "en") -> str:
-    return _localized_text(model.get("titles"), preferred_language) or model.get("alternativeId") or model.get("uuid")
+    return (
+        _localized_text(model.get("titles"), preferred_language)
+        or model.get("alternativeId")
+        or model.get("uuid")
+        or ""
+    )
 
 
 def _process_text_blob(model: dict[str, Any], preferred_language: str = "en") -> str:
@@ -608,37 +680,38 @@ async def _load_process_graph(
     model_id: str,
     preferred_language: str = "en",
 ) -> dict[str, Any]:
-    model = _require_json_result(
-        await _execute_get_operation(
+    # The model plus its descriptions, vertices and edges are independent reads,
+    # so fetch them concurrently over the shared HTTP client.
+    model_payload, descriptions, vertices, edges = await asyncio.gather(
+        _execute_get_operation(
             "getModel",
             path_params={"repositoryId": repository_id, "modelId": model_id},
             query_params={"projection": "ALL"},
         ),
-        "getModel",
+        _paginate_get_operation(
+            "getDescriptions",
+            path_params={"repositoryId": repository_id, "modelId": model_id},
+            query_params={"projection": "ALL"},
+            max_items=50,
+            page_size=50,
+        ),
+        _paginate_get_operation(
+            "listVertices",
+            path_params={"repositoryId": repository_id, "modelId": model_id},
+            query_params={"projection": "ALL"},
+            max_items=500,
+            page_size=200,
+        ),
+        _paginate_get_operation(
+            "getEdges",
+            path_params={"repositoryId": repository_id, "modelId": model_id},
+            query_params={"projection": "ALL"},
+            max_items=500,
+            page_size=200,
+        ),
     )
-    descriptions = await _paginate_get_operation(
-        "getDescriptions",
-        path_params={"repositoryId": repository_id, "modelId": model_id},
-        query_params={"projection": "ALL"},
-        max_items=50,
-        page_size=50,
-    )
-    vertices = await _paginate_get_operation(
-        "listVertices",
-        path_params={"repositoryId": repository_id, "modelId": model_id},
-        query_params={"projection": "ALL"},
-        max_items=500,
-        page_size=200,
-    )
-    edges = await _paginate_get_operation(
-        "getEdges",
-        path_params={"repositoryId": repository_id, "modelId": model_id},
-        query_params={"projection": "ALL"},
-        max_items=500,
-        page_size=200,
-    )
+    model = _require_json_result(model_payload, "getModel")
 
-    symbols: dict[str, Any] = {}
     symbol_ids = sorted(
         {
             vertex["symbol"]["uuid"]
@@ -646,15 +719,30 @@ async def _load_process_graph(
             if isinstance(vertex.get("symbol"), dict) and vertex["symbol"].get("uuid")
         }
     )
-    for symbol_id in symbol_ids:
-        payload = await _execute_get_operation(
-            "getSymbol",
-            path_params={"repositoryId": repository_id, "symbolId": symbol_id},
-            query_params={"projection": "ALL"},
-        )
+
+    # Symbols are fetched one-by-one by the backend; run them concurrently with a
+    # bounded semaphore so large models don't serialize N round-trips.
+    semaphore = asyncio.Semaphore(_SYMBOL_FETCH_CONCURRENCY)
+
+    async def _load_symbol(symbol_id: str) -> tuple[str, dict[str, Any]] | None:
+        async with semaphore:
+            payload = await _execute_get_operation(
+                "getSymbol",
+                path_params={"repositoryId": repository_id, "symbolId": symbol_id},
+                query_params={"projection": "ALL"},
+            )
         result = payload.get("result", {})
         if result.get("ok") and isinstance(result.get("data"), dict):
-            symbols[symbol_id] = result["data"]
+            return symbol_id, result["data"]
+        return None
+
+    fetched_symbols = await asyncio.gather(
+        *(_load_symbol(symbol_id) for symbol_id in symbol_ids)
+    )
+    symbols: dict[str, Any] = {
+        symbol_id: data
+        for symbol_id, data in (item for item in fetched_symbols if item is not None)
+    }
 
     description_texts = [
         _localized_text(item.get("content"), preferred_language)
@@ -1067,14 +1155,21 @@ async def call_api_get(
     path_params: dict[str, Any] | None = None,
     query_params: dict[str, Any] | None = None,
     include_binary_base64: bool = False,
+    max_json_chars: int = _MAX_JSON_CHARS,
 ) -> dict[str, Any]:
-    """Call any documented GET operation by operationId with path/query parameters."""
+    """Call any documented GET operation by operationId with path/query parameters.
+
+    JSON bodies larger than ``max_json_chars`` are returned as a bounded text
+    preview (with ``data_truncated`` and ``data_size_chars``) instead of a full
+    ``data`` object, so a single huge response cannot overflow the client.
+    """
 
     return await _execute_get_operation(
         operation_id,
         path_params=path_params,
         query_params=query_params,
         include_binary_base64=include_binary_base64,
+        max_json_chars=max_json_chars,
     )
 
 
